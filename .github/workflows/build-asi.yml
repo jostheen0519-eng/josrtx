@@ -1,0 +1,88 @@
+name: Build Los Santos Gang Heists ASI (English)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'RobosLosSantos.cpp'
+      - 'RobosLosSantos_v1.8_English_clean*.cpp'
+      - 'version.rc'
+      - '.github/workflows/build-asi.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC x64 tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Prepare build-only MSVC-compatible source
+        shell: pwsh
+        run: |
+          $source = Get-Item -LiteralPath 'RobosLosSantos.cpp' -ErrorAction SilentlyContinue
+          if (-not $source) {
+            $source = Get-ChildItem -File -Filter 'RobosLosSantos_v1.8_English_clean*.cpp' | Select-Object -First 1
+          }
+          if (-not $source) { throw 'Missing C++ source. Add RobosLosSantos.cpp to the repository root.' }
+
+          $raw = [System.IO.File]::ReadAllText($source.FullName)
+          if ($raw -match 'LoadLibraryA\s*\(\s*"ScriptHookV\.dll"') {
+            throw 'The source still contains the forbidden LoadLibraryA fallback.'
+          }
+          if ($raw -notmatch 'GetModuleHandleA\s*\(\s*"ScriptHookV\.dll"') {
+            throw 'GetModuleHandleA("ScriptHookV.dll") was not found in Bootstrap.'
+          }
+
+          $builtinCount = ([regex]::Matches($raw, '__builtin_offsetof')).Count
+          if ($builtinCount -ne 3) { throw "Expected 3 __builtin_offsetof assertions; found $builtinCount. Refusing an unexpected source layout." }
+          $buildText = "#include <cstddef>`r`n" + $raw.Replace('__builtin_offsetof', 'offsetof')
+          $buildSource = Join-Path $env:RUNNER_TEMP 'RobosLosSantos_build.cpp'
+          [System.IO.File]::WriteAllText($buildSource, $buildText, [System.Text.UTF8Encoding]::new($false))
+          "BUILD_SOURCE=$buildSource" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compile version resource
+        shell: pwsh
+        run: |
+          rc.exe /nologo /fo "$env:RUNNER_TEMP\version.res" version.rc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Release x64 ASI with static MSVC CRT
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:GITHUB_WORKSPACE 'LosSantosGangHeists.asi'
+          cl.exe /nologo /std:c++17 /O2 /MT /DNDEBUG /EHsc /GR- /GS `
+            /DWIN32_LEAN_AND_MEAN /DNOMINMAX /LD `
+            "$env:BUILD_SOURCE" "$env:RUNNER_TEMP\version.res" `
+            /link /OUT:"$output" /SUBSYSTEM:WINDOWS /MACHINE:X64 `
+            /OPT:REF /OPT:ICF /INCREMENTAL:NO /DYNAMICBASE /NXCOMPAT
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath $output)) { throw 'The linker did not create LosSantosGangHeists.asi.' }
+          "ASI_PATH=$output" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify PE x64 DLL and version resources
+        shell: pwsh
+        run: |
+          dumpbin.exe /headers "$env:ASI_PATH" | Tee-Object -FilePath "$env:RUNNER_TEMP\pe_headers.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $headers = Get-Content "$env:RUNNER_TEMP\pe_headers.txt" -Raw
+          if ($headers -notmatch '8664 machine \(x64\)') { throw 'Output is not an x64 PE image.' }
+          if ($headers -notmatch 'DLL') { throw 'Output PE characteristics do not identify a DLL plugin.' }
+          (Get-Item "$env:ASI_PATH").VersionInfo | Format-List FileDescription,ProductName,OriginalFilename,FileVersion,ProductVersion
+          Get-FileHash "$env:ASI_PATH" -Algorithm SHA256 | Format-List
+
+      - name: Upload compiled ASI
+        uses: actions/upload-artifact@v4
+        with:
+          name: LosSantosGangHeists-v1.8-English-x64
+          path: LosSantosGangHeists.asi
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
